@@ -212,8 +212,27 @@ def get_best_formats(formats: list) -> dict:
 
 # === FUNKCJE YT-DLP ===
 
+def get_auth_opts(auth_config: dict | None) -> dict:
+    """Zwraca opcje yt-dlp dla autoryzacji"""
+    if not auth_config or auth_config.get('method') is None:
+        return {}
+    
+    opts = {}
+    method = auth_config.get('method')
+    
+    if method == 'browser':
+        opts['cookiesfrombrowser'] = (auth_config['browser'],)
+    elif method == 'file':
+        opts['cookiefile'] = auth_config['path']
+    elif method == 'login':
+        opts['username'] = auth_config.get('username')
+        opts['password'] = auth_config.get('password')
+    
+    return opts
+
+
 @st.cache_data(ttl=300, show_spinner=False)
-def extract_video_info(url: str) -> dict | None:
+def extract_video_info(url: str, _auth_config: dict | None = None) -> dict | None:
     """Pobiera informacje o wideo (z cache 5 min)"""
     ydl_opts = {
         'quiet': True,
@@ -221,6 +240,7 @@ def extract_video_info(url: str) -> dict | None:
         'extract_flat': False,
         'ignoreerrors': True,
         'socket_timeout': 30,
+        **get_auth_opts(_auth_config)
     }
     
     try:
@@ -248,7 +268,8 @@ def download_video(
     format_spec: str, 
     output_path: Path,
     merge_to_mp4: bool = False,
-    progress_callback: Callable | None = None
+    progress_callback: Callable | None = None,
+    auth_config: dict | None = None
 ) -> tuple[bool, str]:
     """Uniwersalna funkcja pobierania"""
     
@@ -267,6 +288,7 @@ def download_video(
         'progress_hooks': [progress_hook] if progress_callback else [],
         'socket_timeout': 60,
         'retries': 3,
+        **get_auth_opts(auth_config)
     }
     
     if merge_to_mp4 and FFMPEG_AVAILABLE:
@@ -310,6 +332,9 @@ def get_format_spec(mode: str) -> str:
 def handle_download(url: str, format_spec: str, is_audio: bool = False):
     """Obsługuje cały proces pobierania z UI"""
     
+    # Pobierz auth_config z session_state
+    auth_config = st.session_state.get('auth_config', {'method': None})
+    
     progress_bar = st.progress(0)
     status_text = st.empty()
     download_container = st.empty()
@@ -325,7 +350,8 @@ def handle_download(url: str, format_spec: str, is_audio: bool = False):
         format_spec=format_spec,
         output_path=DOWNLOAD_DIR,
         merge_to_mp4=merge,
-        progress_callback=update_progress
+        progress_callback=update_progress,
+        auth_config=auth_config
     )
     
     if success:
@@ -377,38 +403,117 @@ if not FFMPEG_AVAILABLE:
 - **Streamlit Cloud:** dodaj `ffmpeg` do `packages.txt`
 """)
 
-# Input URL
-url = st.text_input(
-    "🔗 Wklej link do wideo",
-    placeholder="https://www.youtube.com/watch?v=... lub inny serwis",
-    help="YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, TVP VOD, Dailymotion i wiele innych"
-)
-
 # Stan sesji
 if 'video_info' not in st.session_state:
     st.session_state.video_info = None
 if 'formats' not in st.session_state:
     st.session_state.formats = None
-if 'current_url' not in st.session_state:
-    st.session_state.current_url = None
+if 'last_analyzed_url' not in st.session_state:
+    st.session_state.last_analyzed_url = None
+if 'auth_config' not in st.session_state:
+    st.session_state.auth_config = {'method': None}
+if 'analyze_trigger' not in st.session_state:
+    st.session_state.analyze_trigger = False
 
-# Reset jeśli zmienił się URL
-if url != st.session_state.current_url:
-    st.session_state.video_info = None
-    st.session_state.formats = None
-    st.session_state.current_url = url
 
-# Analiza URL
-if url:
-    if st.button("🔍 Analizuj link", type="primary"):
-        with st.spinner("Analizuję..."):
-            info = extract_video_info(url)
-            if info:
-                st.session_state.video_info = info
-                st.session_state.formats = get_best_formats(info.get('formats', []))
-                st.rerun()
-            else:
-                st.error("Nie udało się przeanalizować linku.")
+def trigger_analysis():
+    """Callback wywoływany po zmianie URL (Enter w polu)"""
+    st.session_state.analyze_trigger = True
+
+
+# Input URL z callbackiem - Enter uruchamia analizę
+st.markdown("**🔗 Wklej link do wideo:**")
+col_url, col_btn = st.columns([4, 1])
+
+with col_url:
+    url = st.text_input(
+        "🔗 Wklej link do wideo",
+        placeholder="https://www.youtube.com/watch?v=...",
+        help="YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, TVP VOD, Dailymotion i wiele innych",
+        on_change=trigger_analysis,
+        key="url_input",
+        label_visibility="collapsed"
+    )
+
+with col_btn:
+    analyze_clicked = st.button("🔍 Analizuj", type="primary", use_container_width=True)
+    if analyze_clicked and url:
+        st.session_state.analyze_trigger = True
+
+# === AUTORYZACJA ===
+with st.expander("🔐 Logowanie do serwisów (opcjonalne)"):
+    st.markdown("""
+    Niektóre treści wymagają zalogowania (np. TVP VOD, YouTube age-restricted).
+    Możesz użyć cookies z przeglądarki - to najbezpieczniejsza metoda.
+    """)
+    
+    auth_method = st.radio(
+        "Metoda autoryzacji",
+        ["Brak", "Cookies z przeglądarki", "Plik cookies.txt", "Login i hasło"],
+        horizontal=True,
+        help="Cookies z przeglądarki to najlepsza opcja - automatycznie używa Twojej sesji"
+    )
+    
+    auth_config = {'method': None}
+    
+    if auth_method == "Cookies z przeglądarki":
+        browser = st.selectbox(
+            "Wybierz przeglądarkę",
+            ["chrome", "firefox", "edge", "opera", "brave", "chromium", "safari"],
+            help="Musisz być zalogowany w tej przeglądarce do serwisu"
+        )
+        auth_config = {'method': 'browser', 'browser': browser}
+        st.info(f"ℹ️ Upewnij się, że jesteś zalogowany w {browser.title()} do serwisu, z którego chcesz pobrać.")
+        
+    elif auth_method == "Plik cookies.txt":
+        cookies_file = st.file_uploader(
+            "Wgraj plik cookies.txt",
+            type=['txt'],
+            help="Eksportuj cookies z przeglądarki używając rozszerzenia (np. 'Get cookies.txt LOCALLY')"
+        )
+        if cookies_file:
+            # Zapisz tymczasowo
+            cookies_path = DOWNLOAD_DIR / "cookies.txt"
+            cookies_path.write_bytes(cookies_file.read())
+            auth_config = {'method': 'file', 'path': str(cookies_path)}
+            st.success("✅ Plik cookies załadowany")
+        
+        with st.popover("Jak wyeksportować cookies?"):
+            st.markdown("""
+            1. Zainstaluj rozszerzenie **"Get cookies.txt LOCALLY"** w przeglądarce
+            2. Wejdź na stronę serwisu i zaloguj się
+            3. Kliknij ikonę rozszerzenia → "Export"
+            4. Zapisz plik i wgraj tutaj
+            """)
+            
+    elif auth_method == "Login i hasło":
+        st.warning("⚠️ Nie zalecane - może nie działać z 2FA i może spowodować blokadę konta")
+        col1, col2 = st.columns(2)
+        with col1:
+            username = st.text_input("Login/Email", key="auth_user")
+        with col2:
+            password = st.text_input("Hasło", type="password", key="auth_pass")
+        if username and password:
+            auth_config = {'method': 'login', 'username': username, 'password': password}
+    
+    # Zapisz w session_state
+    st.session_state.auth_config = auth_config
+
+# Uruchom analizę jeśli triggered i URL się zmienił
+if st.session_state.analyze_trigger and url and url != st.session_state.last_analyzed_url:
+    st.session_state.analyze_trigger = False
+    auth_config = st.session_state.get('auth_config', {'method': None})
+    
+    with st.spinner("Analizuję link..."):
+        info = extract_video_info(url, auth_config)
+        if info:
+            st.session_state.video_info = info
+            st.session_state.formats = get_best_formats(info.get('formats', []))
+            st.session_state.last_analyzed_url = url
+        else:
+            st.error("Nie udało się przeanalizować linku. Sprawdź czy URL jest poprawny.")
+            st.session_state.video_info = None
+            st.session_state.formats = None
 
 # Wyświetl info o wideo
 if st.session_state.video_info:
