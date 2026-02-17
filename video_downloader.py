@@ -1,64 +1,90 @@
 """
 Inteligentny Video Downloader dla Streamlit
 Używa yt-dlp do pobierania wideo z setek serwisów
+
+Kompatybilny ze Streamlit Cloud - wymaga packages.txt z ffmpeg
 """
 
 import streamlit as st
 import yt_dlp
 import os
 import re
-import json
+import subprocess
 from pathlib import Path
-from datetime import datetime
 import tempfile
-import shutil
+import time
+from typing import Callable
 
-# Konfiguracja strony
+
+# === KONFIGURACJA ===
+
+def check_ffmpeg() -> bool:
+    """Sprawdza czy ffmpeg jest zainstalowany"""
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-version'], 
+            capture_output=True, 
+            text=True,
+            timeout=5
+        )
+        return result.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
+FFMPEG_AVAILABLE = check_ffmpeg()
+
+# Katalog na pobrane pliki
+DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "video_downloads"
+DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+# Maksymalny rozmiar pliku (500MB dla Streamlit Cloud)
+MAX_FILE_SIZE = 500 * 1024 * 1024
+
+
+def cleanup_old_files(max_age_seconds: int = 3600):
+    """Usuwa pliki starsze niż max_age_seconds"""
+    try:
+        now = time.time()
+        for f in DOWNLOAD_DIR.iterdir():
+            if f.is_file() and (now - f.stat().st_mtime) > max_age_seconds:
+                f.unlink()
+    except Exception:
+        pass
+
+
+# Czyść przy starcie
+cleanup_old_files()
+
+
+# === KONFIGURACJA STRONY ===
+
 st.set_page_config(
     page_title="Video Downloader",
     page_icon="🎬",
     layout="wide"
 )
 
-# Style CSS
 st.markdown("""
 <style>
     .stAlert {margin-top: 1rem;}
-    .download-info {
-        background-color: #1e1e1e;
-        padding: 1rem;
-        border-radius: 0.5rem;
-        margin: 1rem 0;
-    }
-    .format-card {
-        border: 1px solid #333;
-        padding: 0.8rem;
-        border-radius: 0.5rem;
-        margin: 0.5rem 0;
+    .download-box {
+        border: 2px dashed #4CAF50;
+        border-radius: 10px;
+        padding: 20px;
+        text-align: center;
+        margin: 10px 0;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# Katalog na pobrane pliki
-DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "video_downloads"
-DOWNLOAD_DIR.mkdir(exist_ok=True)
 
-
-def clean_filename(filename: str) -> str:
-    """Czyści nazwę pliku z niedozwolonych znaków"""
-    # Usuń znaki niedozwolone w nazwach plików
-    cleaned = re.sub(r'[<>:"/\\|?*]', '', filename)
-    # Ogranicz długość
-    if len(cleaned) > 200:
-        cleaned = cleaned[:200]
-    return cleaned.strip()
-
+# === FUNKCJE POMOCNICZE ===
 
 def format_filesize(size_bytes: int | None) -> str:
-    """Formatuje rozmiar pliku do czytelnej postaci"""
+    """Formatuje rozmiar pliku"""
     if size_bytes is None:
         return "nieznany"
-    
     for unit in ['B', 'KB', 'MB', 'GB']:
         if size_bytes < 1024:
             return f"{size_bytes:.1f} {unit}"
@@ -70,29 +96,45 @@ def format_duration(seconds: int | None) -> str:
     """Formatuje czas trwania"""
     if seconds is None:
         return "nieznany"
-    
     hours = seconds // 3600
     minutes = (seconds % 3600) // 60
     secs = seconds % 60
-    
     if hours > 0:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
 
 
+def get_mime_type(filepath: Path) -> str:
+    """Zwraca MIME type na podstawie rozszerzenia"""
+    ext = filepath.suffix.lower()
+    mime_map = {
+        '.mp4': 'video/mp4',
+        '.webm': 'video/webm',
+        '.mkv': 'video/x-matroska',
+        '.avi': 'video/x-msvideo',
+        '.mov': 'video/quicktime',
+        '.m4a': 'audio/mp4',
+        '.mp3': 'audio/mpeg',
+        '.opus': 'audio/opus',
+        '.ogg': 'audio/ogg',
+        '.wav': 'audio/wav',
+    }
+    return mime_map.get(ext, 'application/octet-stream')
+
+
 def get_best_formats(formats: list) -> dict:
     """
-    Inteligentnie wybiera najlepsze formaty do pobrania.
-    Filtruje śmieci, reklamy, banery i zwraca sensowne opcje.
+    Inteligentnie wybiera najlepsze formaty.
+    Filtruje śmieci i zwraca sensowne opcje.
     """
     result = {
-        'video_audio': [],  # Pliki z video+audio razem
-        'video_only': [],   # Tylko video (do scalenia)
-        'audio_only': [],   # Tylko audio
+        'video_audio': [],
+        'video_only': [],
+        'audio_only': [],
     }
     
     seen_resolutions = set()
-    seen_audio_bitrates = set()
+    seen_audio = set()
     
     for fmt in formats:
         format_id = fmt.get('format_id', '')
@@ -100,80 +142,67 @@ def get_best_formats(formats: list) -> dict:
         filesize = fmt.get('filesize') or fmt.get('filesize_approx')
         
         # Filtruj śmieci
-        # Pomijaj formaty bez rozszerzenia lub z podejrzanymi ID
         if not ext or ext in ['mhtml', 'none']:
             continue
-        
-        # Pomijaj formaty reklamowe/storyboardy
         if any(skip in format_id.lower() for skip in ['storyboard', 'thumb', 'poster', 'banner']):
             continue
-        
-        # Pomijaj bardzo małe pliki (prawdopodobnie miniatury)
-        if filesize and filesize < 100000:  # < 100KB
+        if filesize and filesize < 100000:
             continue
         
         vcodec = fmt.get('vcodec', 'none')
         acodec = fmt.get('acodec', 'none')
-        
-        has_video = vcodec != 'none' and vcodec is not None
-        has_audio = acodec != 'none' and acodec is not None
+        has_video = vcodec not in ('none', None)
+        has_audio = acodec not in ('none', None)
         
         height = fmt.get('height')
-        width = fmt.get('width')
         fps = fmt.get('fps')
-        abr = fmt.get('abr')  # audio bitrate
-        tbr = fmt.get('tbr')  # total bitrate
+        abr = fmt.get('abr')
+        tbr = fmt.get('tbr')
         
         format_info = {
             'format_id': format_id,
             'ext': ext,
             'filesize': filesize,
             'filesize_str': format_filesize(filesize),
-            'vcodec': vcodec if has_video else None,
-            'acodec': acodec if has_audio else None,
             'height': height,
-            'width': width,
             'fps': fps,
             'abr': abr,
             'tbr': tbr,
         }
         
         if has_video and has_audio:
-            # Pełne wideo z dźwiękiem - najlepsze opcje
-            resolution_key = f"{height}p_{ext}"
-            if resolution_key not in seen_resolutions and height:
-                seen_resolutions.add(resolution_key)
+            key = f"{height}p_{ext}"
+            if key not in seen_resolutions and height:
+                seen_resolutions.add(key)
                 format_info['label'] = f"{height}p ({ext.upper()})"
                 if fps and fps > 30:
                     format_info['label'] += f" {fps}fps"
                 result['video_audio'].append(format_info)
                 
         elif has_video and not has_audio:
-            # Tylko wideo
-            resolution_key = f"{height}p_{ext}_video"
-            if resolution_key not in seen_resolutions and height:
-                seen_resolutions.add(resolution_key)
+            key = f"{height}p_{ext}_vo"
+            if key not in seen_resolutions and height:
+                seen_resolutions.add(key)
                 format_info['label'] = f"{height}p video ({ext.upper()})"
                 if fps and fps > 30:
                     format_info['label'] += f" {fps}fps"
                 result['video_only'].append(format_info)
                 
         elif has_audio and not has_video:
-            # Tylko audio
-            audio_key = f"{abr}_{ext}_audio"
-            if audio_key not in seen_audio_bitrates and ext in ['m4a', 'mp3', 'opus', 'webm', 'aac']:
-                seen_audio_bitrates.add(audio_key)
+            key = f"{abr}_{ext}"
+            if key not in seen_audio and ext in ['m4a', 'mp3', 'opus', 'webm', 'aac', 'ogg']:
+                seen_audio.add(key)
                 format_info['label'] = f"Audio {ext.upper()}"
                 if abr:
                     format_info['label'] += f" {int(abr)}kbps"
                 result['audio_only'].append(format_info)
     
-    # Sortuj po jakości (malejąco)
-    result['video_audio'].sort(key=lambda x: (x.get('height') or 0, x.get('tbr') or 0), reverse=True)
-    result['video_only'].sort(key=lambda x: (x.get('height') or 0, x.get('tbr') or 0), reverse=True)
-    result['audio_only'].sort(key=lambda x: x.get('abr') or 0, reverse=True)
+    # Sortuj malejąco po jakości
+    result['video_audio'].sort(key=lambda x: (x.get('height') or 0), reverse=True)
+    result['video_only'].sort(key=lambda x: (x.get('height') or 0), reverse=True)
+    result['audio_only'].sort(key=lambda x: (x.get('abr') or 0), reverse=True)
     
-    # Ogranicz liczbę opcji
+    # Limituj
     result['video_audio'] = result['video_audio'][:8]
     result['video_only'] = result['video_only'][:5]
     result['audio_only'] = result['audio_only'][:4]
@@ -181,26 +210,47 @@ def get_best_formats(formats: list) -> dict:
     return result
 
 
+# === FUNKCJE YT-DLP ===
+
+@st.cache_data(ttl=300, show_spinner=False)
 def extract_video_info(url: str) -> dict | None:
-    """Pobiera informacje o wideo bez pobierania pliku"""
+    """Pobiera informacje o wideo (z cache 5 min)"""
     ydl_opts = {
         'quiet': True,
         'no_warnings': True,
         'extract_flat': False,
         'ignoreerrors': True,
+        'socket_timeout': 30,
     }
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            return info
+            if info:
+                return {
+                    'title': info.get('title'),
+                    'duration': info.get('duration'),
+                    'view_count': info.get('view_count'),
+                    'upload_date': info.get('upload_date'),
+                    'uploader': info.get('uploader') or info.get('channel'),
+                    'thumbnail': info.get('thumbnail'),
+                    'extractor': info.get('extractor'),
+                    'formats': info.get('formats', []),
+                    'webpage_url': info.get('webpage_url', url),
+                }
     except Exception as e:
-        st.error(f"Błąd podczas analizy URL: {str(e)}")
-        return None
+        st.error(f"Błąd analizy: {str(e)}")
+    return None
 
 
-def download_video(url: str, format_id: str, output_path: Path, progress_callback=None) -> tuple[bool, str]:
-    """Pobiera wideo w wybranym formacie"""
+def download_video(
+    url: str, 
+    format_spec: str, 
+    output_path: Path,
+    merge_to_mp4: bool = False,
+    progress_callback: Callable | None = None
+) -> tuple[bool, str]:
+    """Uniwersalna funkcja pobierania"""
     
     def progress_hook(d):
         if progress_callback and d['status'] == 'downloading':
@@ -208,73 +258,130 @@ def download_video(url: str, format_id: str, output_path: Path, progress_callbac
             downloaded = d.get('downloaded_bytes', 0)
             if total > 0:
                 progress_callback(downloaded / total, d.get('_percent_str', ''))
-    
-    ydl_opts = {
-        'format': format_id,
-        'outtmpl': str(output_path / '%(title)s.%(ext)s'),
-        'quiet': True,
-        'no_warnings': True,
-        'progress_hooks': [progress_hook] if progress_callback else [],
-    }
-    
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            filename = ydl.prepare_filename(info)
-            return True, filename
-    except Exception as e:
-        return False, str(e)
-
-
-def download_best_quality(url: str, output_path: Path, audio_only: bool = False, progress_callback=None) -> tuple[bool, str]:
-    """Pobiera wideo w najlepszej jakości (automatyczny wybór)"""
-    
-    def progress_hook(d):
-        if progress_callback and d['status'] == 'downloading':
-            total = d.get('total_bytes') or d.get('total_bytes_estimate', 0)
-            downloaded = d.get('downloaded_bytes', 0)
-            if total > 0:
-                progress_callback(downloaded / total, d.get('_percent_str', ''))
-    
-    if audio_only:
-        format_spec = 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio'
-    else:
-        # Preferuj formaty z video+audio, potem scal najlepsze
-        format_spec = 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best'
     
     ydl_opts = {
         'format': format_spec,
-        'outtmpl': str(output_path / '%(title)s.%(ext)s'),
+        'outtmpl': str(output_path / '%(title).100s.%(ext)s'),  # Limit nazwy do 100 znaków
         'quiet': True,
         'no_warnings': True,
         'progress_hooks': [progress_hook] if progress_callback else [],
-        'merge_output_format': 'mp4' if not audio_only else None,
+        'socket_timeout': 60,
+        'retries': 3,
     }
+    
+    if merge_to_mp4 and FFMPEG_AVAILABLE:
+        ydl_opts['merge_output_format'] = 'mp4'
     
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             filename = ydl.prepare_filename(info)
-            # Popraw rozszerzenie jeśli było scalanie
-            if not audio_only and not filename.endswith('.mp4'):
+            
+            # Sprawdź czy istnieje wersja .mp4 po scaleniu
+            if merge_to_mp4 and FFMPEG_AVAILABLE:
                 mp4_path = Path(filename).with_suffix('.mp4')
                 if mp4_path.exists():
                     filename = str(mp4_path)
+            
             return True, filename
     except Exception as e:
         return False, str(e)
+
+
+def get_format_spec(mode: str) -> str:
+    """Zwraca format spec w zależności od trybu i dostępności ffmpeg"""
+    
+    if mode == 'audio':
+        return 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio'
+    
+    if mode == 'best':
+        if FFMPEG_AVAILABLE:
+            # Najlepsza jakość - scal strumienie
+            return 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best'
+        else:
+            # Bez ffmpeg - tylko progressive
+            return 'best[height<=1080][ext=mp4]/best[height<=720][ext=mp4]/best[ext=mp4]/best[height<=1080]/best'
+    
+    return mode  # Bezpośredni format_id
+
+
+# === FUNKCJA OBSŁUGI POBIERANIA Z UI ===
+
+def handle_download(url: str, format_spec: str, is_audio: bool = False):
+    """Obsługuje cały proces pobierania z UI"""
+    
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    download_container = st.empty()
+    
+    def update_progress(progress: float, percent_str: str):
+        progress_bar.progress(min(progress, 1.0))
+        status_text.text(f"Pobieranie: {percent_str}")
+    
+    # Pobierz
+    merge = not is_audio and FFMPEG_AVAILABLE and '+' in format_spec
+    success, result = download_video(
+        url=url,
+        format_spec=format_spec,
+        output_path=DOWNLOAD_DIR,
+        merge_to_mp4=merge,
+        progress_callback=update_progress
+    )
+    
+    if success:
+        progress_bar.progress(1.0)
+        status_text.text("✅ Gotowe!")
+        
+        filepath = Path(result)
+        if filepath.exists():
+            file_size = filepath.stat().st_size
+            
+            # Ostrzeżenie dla dużych plików
+            if file_size > MAX_FILE_SIZE:
+                st.warning(f"⚠️ Plik jest duży ({format_filesize(file_size)}). Pobieranie może chwilę potrwać.")
+            
+            # Przycisk pobierania
+            with download_container:
+                with open(filepath, 'rb') as f:
+                    st.download_button(
+                        label=f"💾 Zapisz: {filepath.name} ({format_filesize(file_size)})",
+                        data=f,  # Przekazujemy file object, nie f.read()
+                        file_name=filepath.name,
+                        mime=get_mime_type(filepath),
+                        type="primary",
+                        use_container_width=True
+                    )
+        else:
+            st.error("Plik nie został znaleziony po pobraniu.")
+    else:
+        progress_bar.empty()
+        status_text.empty()
+        st.error(f"Błąd pobierania: {result}")
 
 
 # === INTERFEJS UŻYTKOWNIKA ===
 
 st.title("🎬 Inteligentny Video Downloader")
-st.markdown("Pobieraj wideo z YouTube, Vimeo, Twitter/X, TikTok, i setek innych serwisów")
+st.markdown("Pobieraj wideo z YouTube, Vimeo, Twitter/X, TikTok, TVP VOD i setek innych serwisów")
+
+# Ostrzeżenie o ffmpeg
+if not FFMPEG_AVAILABLE:
+    with st.expander("⚠️ FFmpeg nie jest zainstalowany", expanded=True):
+        st.markdown("""
+**Bez FFmpeg możesz pobierać tylko formaty z wbudowanym dźwiękiem (niższa jakość).**
+
+**Instalacja:**
+- **Windows:** `winget install FFmpeg`
+- **Linux:** `sudo apt install ffmpeg`
+- **macOS:** `brew install ffmpeg`
+- **Streamlit Cloud:** dodaj `ffmpeg` do `packages.txt`
+""")
 
 # Input URL
 url = st.text_input(
     "🔗 Wklej link do wideo",
-    placeholder="https://www.youtube.com/watch?v=...",
-    help="Obsługiwane: YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, Dailymotion, i wiele innych"
+    placeholder="https://www.youtube.com/watch?v=... lub inny serwis",
+    help="YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, TVP VOD, Dailymotion i wiele innych"
 )
 
 # Stan sesji
@@ -282,250 +389,111 @@ if 'video_info' not in st.session_state:
     st.session_state.video_info = None
 if 'formats' not in st.session_state:
     st.session_state.formats = None
+if 'current_url' not in st.session_state:
+    st.session_state.current_url = None
+
+# Reset jeśli zmienił się URL
+if url != st.session_state.current_url:
+    st.session_state.video_info = None
+    st.session_state.formats = None
+    st.session_state.current_url = url
 
 # Analiza URL
 if url:
-    col1, col2 = st.columns([1, 4])
-    
-    with col1:
-        analyze_btn = st.button("🔍 Analizuj", type="primary", use_container_width=True)
-    
-    if analyze_btn:
-        with st.spinner("Analizuję link..."):
+    if st.button("🔍 Analizuj link", type="primary"):
+        with st.spinner("Analizuję..."):
             info = extract_video_info(url)
-            
             if info:
                 st.session_state.video_info = info
                 st.session_state.formats = get_best_formats(info.get('formats', []))
                 st.rerun()
             else:
-                st.error("Nie udało się przeanalizować linku. Sprawdź czy URL jest poprawny.")
+                st.error("Nie udało się przeanalizować linku.")
 
-# Wyświetl informacje o wideo
+# Wyświetl info o wideo
 if st.session_state.video_info:
     info = st.session_state.video_info
     formats = st.session_state.formats
     
     st.divider()
     
-    # Info o wideo
+    # Nagłówek z miniaturką
     col1, col2 = st.columns([1, 2])
     
     with col1:
-        thumbnail = info.get('thumbnail')
-        if thumbnail:
-            st.image(thumbnail, use_container_width=True)
+        if info.get('thumbnail'):
+            st.image(info['thumbnail'], use_container_width=True)
     
     with col2:
         st.subheader(info.get('title', 'Nieznany tytuł'))
         
-        # Metadane
-        meta_cols = st.columns(4)
-        with meta_cols[0]:
-            st.metric("⏱️ Czas", format_duration(info.get('duration')))
-        with meta_cols[1]:
-            st.metric("👁️ Wyświetlenia", f"{info.get('view_count', 0):,}" if info.get('view_count') else "—")
-        with meta_cols[2]:
-            st.metric("📅 Data", info.get('upload_date', '—')[:10] if info.get('upload_date') else "—")
-        with meta_cols[3]:
-            st.metric("🌐 Źródło", info.get('extractor', 'nieznane')[:15])
+        cols = st.columns(4)
+        cols[0].metric("⏱️ Czas", format_duration(info.get('duration')))
+        cols[1].metric("👁️ Wyświetlenia", f"{info.get('view_count', 0):,}" if info.get('view_count') else "—")
+        cols[2].metric("📅 Data", info.get('upload_date', '—')[:10] if info.get('upload_date') else "—")
+        cols[3].metric("🌐 Źródło", info.get('extractor', '?')[:12])
         
-        uploader = info.get('uploader') or info.get('channel')
-        if uploader:
-            st.caption(f"Autor: **{uploader}**")
+        if info.get('uploader'):
+            st.caption(f"Autor: **{info['uploader']}**")
     
     st.divider()
     
     # Opcje pobierania
-    st.subheader("📥 Opcje pobierania")
+    st.subheader("📥 Pobieranie")
     
-    tab1, tab2, tab3 = st.tabs(["🎯 Szybkie pobieranie", "🎛️ Wybierz format", "🎵 Tylko audio"])
+    tab1, tab2, tab3 = st.tabs(["🎯 Szybkie", "🎛️ Wybór formatu", "🎵 Audio"])
     
     with tab1:
-        st.markdown("Automatycznie wybierze najlepszą jakość (max 1080p, format MP4)")
+        if FFMPEG_AVAILABLE:
+            st.markdown("Najlepsza jakość do 1080p, format MP4")
+        else:
+            st.markdown("⚠️ Bez FFmpeg - jakość może być ograniczona")
         
-        if st.button("⬇️ Pobierz najlepszą jakość", type="primary", key="download_best"):
-            progress_bar = st.progress(0)
-            status_text = st.empty()
-            
-            def update_progress(progress, percent_str):
-                progress_bar.progress(progress)
-                status_text.text(f"Pobieranie: {percent_str}")
-            
-            with st.spinner("Pobieranie..."):
-                success, result = download_best_quality(url, DOWNLOAD_DIR, progress_callback=update_progress)
-                
-                if success:
-                    progress_bar.progress(1.0)
-                    status_text.text("✅ Pobrano!")
-                    
-                    filepath = Path(result)
-                    if filepath.exists():
-                        with open(filepath, 'rb') as f:
-                            st.download_button(
-                                label=f"💾 Zapisz: {filepath.name}",
-                                data=f.read(),
-                                file_name=filepath.name,
-                                mime="video/mp4",
-                                type="primary"
-                            )
-                else:
-                    st.error(f"Błąd pobierania: {result}")
+        if st.button("⬇️ Pobierz najlepszą jakość", type="primary", key="dl_best"):
+            handle_download(url, get_format_spec('best'))
     
     with tab2:
         if formats['video_audio']:
-            st.markdown("**🎬 Wideo z dźwiękiem:**")
+            st.markdown("**Wideo z dźwiękiem:**")
             
-            format_options = {f"{fmt['label']} - {fmt['filesize_str']}": fmt['format_id'] 
-                           for fmt in formats['video_audio']}
+            options = {f"{f['label']} - {f['filesize_str']}": f['format_id'] 
+                      for f in formats['video_audio']}
             
-            selected_format = st.selectbox(
-                "Wybierz jakość",
-                options=list(format_options.keys()),
-                key="format_select"
-            )
+            selected = st.selectbox("Wybierz format", list(options.keys()), key="fmt_select")
             
-            if st.button("⬇️ Pobierz wybrany format", key="download_selected"):
-                format_id = format_options[selected_format]
-                
-                progress_bar = st.progress(0)
-                status_text = st.empty()
-                
-                def update_progress(progress, percent_str):
-                    progress_bar.progress(progress)
-                    status_text.text(f"Pobieranie: {percent_str}")
-                
-                with st.spinner("Pobieranie..."):
-                    success, result = download_video(url, format_id, DOWNLOAD_DIR, progress_callback=update_progress)
-                    
-                    if success:
-                        progress_bar.progress(1.0)
-                        status_text.text("✅ Pobrano!")
-                        
-                        filepath = Path(result)
-                        if filepath.exists():
-                            with open(filepath, 'rb') as f:
-                                mime_type = "video/mp4" if filepath.suffix == '.mp4' else "video/webm"
-                                st.download_button(
-                                    label=f"💾 Zapisz: {filepath.name}",
-                                    data=f.read(),
-                                    file_name=filepath.name,
-                                    mime=mime_type,
-                                    type="primary"
-                                )
-                    else:
-                        st.error(f"Błąd pobierania: {result}")
+            if st.button("⬇️ Pobierz", key="dl_format"):
+                handle_download(url, options[selected])
         else:
-            st.info("Brak formatów wideo z dźwiękiem. Użyj 'Szybkie pobieranie' aby automatycznie scalić strumienie.")
+            st.info("Brak formatów z wbudowanym dźwiękiem. Użyj 'Szybkie' dla automatycznego scalania.")
+            
+            if formats['video_only'] and FFMPEG_AVAILABLE:
+                st.markdown("**Dostępne formaty video-only (wymagają scalenia):**")
+                for f in formats['video_only'][:3]:
+                    st.caption(f"• {f['label']}")
     
     with tab3:
         st.markdown("Pobierz tylko ścieżkę dźwiękową")
         
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            if st.button("🎵 Najlepsze audio", key="dl_audio_best"):
+                handle_download(url, get_format_spec('audio'), is_audio=True)
+        
         if formats['audio_only']:
-            audio_options = {f"{fmt['label']} - {fmt['filesize_str']}": fmt['format_id'] 
-                          for fmt in formats['audio_only']}
-            
-            selected_audio = st.selectbox(
-                "Wybierz format audio",
-                options=list(audio_options.keys()),
-                key="audio_select"
-            )
-            
-            col1, col2 = st.columns(2)
-            
-            with col1:
-                if st.button("⬇️ Pobierz wybrane audio", key="download_audio_selected"):
-                    format_id = audio_options[selected_audio]
-                    
-                    progress_bar = st.progress(0)
-                    status_text = st.empty()
-                    
-                    def update_progress(progress, percent_str):
-                        progress_bar.progress(progress)
-                        status_text.text(f"Pobieranie: {percent_str}")
-                    
-                    with st.spinner("Pobieranie..."):
-                        success, result = download_video(url, format_id, DOWNLOAD_DIR, progress_callback=update_progress)
-                        
-                        if success:
-                            progress_bar.progress(1.0)
-                            status_text.text("✅ Pobrano!")
-                            
-                            filepath = Path(result)
-                            if filepath.exists():
-                                with open(filepath, 'rb') as f:
-                                    st.download_button(
-                                        label=f"💾 Zapisz: {filepath.name}",
-                                        data=f.read(),
-                                        file_name=filepath.name,
-                                        mime="audio/mpeg",
-                                        type="primary"
-                                    )
-                        else:
-                            st.error(f"Błąd pobierania: {result}")
-            
             with col2:
-                if st.button("🎵 Najlepsze audio (auto)", key="download_audio_best"):
-                    progress_bar = st.progress(0)
-                    status_text = st.empty()
-                    
-                    def update_progress(progress, percent_str):
-                        progress_bar.progress(progress)
-                        status_text.text(f"Pobieranie: {percent_str}")
-                    
-                    with st.spinner("Pobieranie..."):
-                        success, result = download_best_quality(url, DOWNLOAD_DIR, audio_only=True, progress_callback=update_progress)
-                        
-                        if success:
-                            progress_bar.progress(1.0)
-                            status_text.text("✅ Pobrano!")
-                            
-                            filepath = Path(result)
-                            if filepath.exists():
-                                with open(filepath, 'rb') as f:
-                                    st.download_button(
-                                        label=f"💾 Zapisz: {filepath.name}",
-                                        data=f.read(),
-                                        file_name=filepath.name,
-                                        mime="audio/mpeg",
-                                        type="primary"
-                                    )
-                        else:
-                            st.error(f"Błąd pobierania: {result}")
-        else:
-            if st.button("🎵 Pobierz najlepsze audio", key="download_audio_best_fallback"):
-                progress_bar = st.progress(0)
-                status_text = st.empty()
+                audio_opts = {f"{f['label']} - {f['filesize_str']}": f['format_id'] 
+                            for f in formats['audio_only']}
+                selected_audio = st.selectbox("Lub wybierz:", list(audio_opts.keys()), key="audio_select")
                 
-                def update_progress(progress, percent_str):
-                    progress_bar.progress(progress)
-                    status_text.text(f"Pobieranie: {percent_str}")
-                
-                with st.spinner("Pobieranie..."):
-                    success, result = download_best_quality(url, DOWNLOAD_DIR, audio_only=True, progress_callback=update_progress)
-                    
-                    if success:
-                        progress_bar.progress(1.0)
-                        status_text.text("✅ Pobrano!")
-                        
-                        filepath = Path(result)
-                        if filepath.exists():
-                            with open(filepath, 'rb') as f:
-                                st.download_button(
-                                    label=f"💾 Zapisz: {filepath.name}",
-                                    data=f.read(),
-                                    file_name=filepath.name,
-                                    mime="audio/mpeg",
-                                    type="primary"
-                                )
-                    else:
-                        st.error(f"Błąd pobierania: {result}")
+                if st.button("⬇️ Pobierz", key="dl_audio_fmt"):
+                    handle_download(url, audio_opts[selected_audio], is_audio=True)
 
 # Stopka
 st.divider()
 st.caption("""
-**Obsługiwane serwisy:** YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, Dailymotion, 
-Twitch, Reddit, SoundCloud, Bandcamp, i [wiele innych](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)
+**Obsługiwane:** YouTube, Vimeo, Twitter/X, TikTok, Facebook, Instagram, TVP VOD, Polsat, 
+Dailymotion, Twitch, Reddit, SoundCloud i [setki innych](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)
 
-⚠️ Używaj odpowiedzialnie. Respektuj prawa autorskie i warunki użytkowania serwisów.
+⚠️ Używaj odpowiedzialnie. Respektuj prawa autorskie.
 """)
